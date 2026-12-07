@@ -11,7 +11,7 @@
 | 任務 | 目標 | 最終 Public LB | 關鍵最終管線 |
 | :--- | :--- | :---: | :--- |
 | **Task 1 (T1)** | 棋手辨識（從 600 位候選中找出同一棋手，Top-5 指數衰減計分） | **`0.84848484`** (Rank 31/136) | `GoPlayerNet` (3-model `0.50/0.35/0.15`) + 8-TTA + 50% 對稱 L2-SP TTT + Dual-Head 2304-dim Concat LR + `symb_unp` + NCD + CSLS20 |
-| **Task 2 (T2)** | 段位預測（10 類 `D..6D`，容忍 ±1 段指數衰減計分） | **`0.6608562`** | `0.55 × FINAL_06609` (81 合約 `caruana_geom_logpool`) + `0.45 × E4refit_06593` log-prob 混合 + 貝氏期望獎勵解碼 |
+| **Task 2 (T2)** | 段位預測（10 類 `D..6D`，容忍 ±1 段指數衰減計分） | **`0.6609`** | 81 合約 `caruana_geom_logpool` 集成，只用官方資料（`task2/pipeline/make_submission.py`） |
 
 ---
 
@@ -33,6 +33,28 @@ AICUP-2026-Go-Engineering/
 │   └── pipeline/            # 81 合約集成分支、外部過濾、後處理與最終混合解碼器
 └── tests/                   # 合成單元測試與倉庫衛生檢查 (pytest)
 ```
+
+---
+
+## 資料來源（不附原始資料，請自行下載）
+
+| 資料 | 用在 | 來源 |
+|---|---|---|
+| 官方資料 | T1、T2 | [AILAB-NDHU/aicup2026-go-dataset](https://github.com/AILAB-NDHU/aicup2026-go-dataset) |
+| Fox 棋譜 | 只有 T1 | [featurecat/go-dataset](https://github.com/featurecat/go-dataset)（GPL-3.0） |
+| OGS 2021 棋譜 | 只有 T1 | [archive.org/details/ogs2021](https://archive.org/details/ogs2021)（`sgfs-by-date.tar.gz`） |
+| NNGS 棋譜 | 只有 T1 | 公開檔 `NNGS_all_SGF_files_packed_with_PPMd_in7zip.7z` |
+
+外部棋譜轉換程式與過濾規則在 [common/external_data/](common/external_data/)。模型權重與推論所需快取放在 [Release t1-final-v1](https://github.com/3rskine/AICUP-2026-Go-Engineering/releases/tag/t1-final-v1)。
+
+## 重現最終提交檔
+
+| 任務 | 指令 | 預期 SHA-256 |
+|---|---|---|
+| T1 | 見 [task1/infer/README_final.md](task1/infer/README_final.md)（需 CUDA GPU） | `b2ae93e7…f849` |
+| T2 | `python task2/pipeline/make_submission.py --out out/submission_task2.csv --final-json out/FINAL.json` | `65efa17d…66eb` |
+
+2026-12-08 從乾淨 clone 重跑，兩份都逐位元相同。
 
 ---
 
