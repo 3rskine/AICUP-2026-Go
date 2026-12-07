@@ -1,0 +1,32 @@
+﻿{
+ "source_prefix": "ogs",
+ "selected_accounts_before_window": 5417,
+ "accounts_kept": 4317,
+ "accounts_dropped_under30_in_window": 1100,
+ "rows_kept": 336643,
+ "missing_DT_deleted": 0,
+ "official_label_counts_kept": {
+  "B": 877,
+  "C": 284,
+  "5D": 202,
+  "4D": 248,
+  "6D": 155,
+  "3D": 312,
+  "2D": 389,
+  "1D": 424,
+  "A": 1426
+ },
+ "window_start_year_accounts": {
+  "2013": 1,
+  "2014": 39,
+  "2015": 273,
+  "2016": 588,
+  "2017": 336,
+  "2018": 293,
+  "2019": 480,
+  "2020": 856,
+  "2021": 1451
+ },
+ "rows_csv": "/mnt/md0/user_erskine123/t1_resume/filter/ogs_v2/win180/ogs_win180_rows.csv",
+ "window_rule": "per account sliding 180 days by DT; max games; tie -> earliest start; keep >=30"
+}

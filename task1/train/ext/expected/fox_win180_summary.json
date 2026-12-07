@@ -1,0 +1,27 @@
+﻿{
+ "source_prefix": "fox",
+ "selected_accounts_before_window": 68091,
+ "accounts_kept": 55632,
+ "accounts_dropped_under30_in_window": 12459,
+ "rows_kept": 4263421,
+ "missing_DT_deleted": 0,
+ "official_label_counts_kept": {
+  "D": 3507,
+  "A": 10248,
+  "1D": 8884,
+  "B": 4262,
+  "3D": 12520,
+  "4D": 6531,
+  "C": 3038,
+  "6D": 6642
+ },
+ "window_start_year_accounts": {
+  "2015": 17,
+  "2016": 4,
+  "2017": 38853,
+  "2018": 6617,
+  "2019": 10141
+ },
+ "rows_csv": "/mnt/md0/user_erskine123/t1_resume/filter/fox_v2/win180/fox_win180_rows.csv",
+ "window_rule": "per account sliding 180 days by DT; max games; tie -> earliest start; keep >=30"
+}
