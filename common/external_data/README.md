@@ -1,6 +1,6 @@
 # 外部資料前處理（Fox／OGS／NNGS）
 
-T1 與 T2 都用到外部棋譜。本資料夾放「原始棋譜 → AICUP 格式 CSV」這一段的程式。
+T1 最終提交用到外部棋譜；T2 最終提交只用官方資料，下面的 T2 程式屬於未採用的實驗。本資料夾放「原始棋譜 → AICUP 格式 CSV」這一段的程式。
 
 ## 資料來源
 
@@ -44,7 +44,7 @@ python -I convert_ogs_nngs.py --sources ogs nngs --out-dir <輸出資料夾>
 
 ## 下游
 
-- T2：`task2/pipeline/external_filters/filter_fox_tol.py`、`filter_nngs_tol.py` → `task2/pipeline/postproc_and_trees/e4/build_ext_shards.py`。
+- T2（實驗，未用於最終提交）：`task2/pipeline/external_filters/filter_fox_tol.py`、`filter_nngs_tol.py` → `task2/pipeline/postproc_and_trees/e4/build_ext_shards.py`。
 - T1：外部 CSV → `ext_clean.npz`（套用 T1 外部資料規則）→ `task1/train/build_clean_npz.py` 併入官方資料。
 
 ## 已知缺口
