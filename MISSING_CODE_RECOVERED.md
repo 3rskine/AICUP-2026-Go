@@ -32,4 +32,8 @@
 | `ratingnet_features.py` | `bundle/cnn_bilstm_adapter.py` |
 | `evaluator_my_method.py` | `explorers/kuboki/run_simplified.py` |
 | `katago_setup.py`、`engine.py` | `explorers/katarank/preflight_katarank.py` |
-| OGS 容忍度過濾程式 | T2 外部資料過濾 |
+| OGS 容忍度過濾程式 | T2 外部資料實驗（未用於最終提交，不影響重現） |
+
+## T2 最終提交只用官方資料
+
+T2 最終提交（`FINAL.json`，Public 0.6609）只用官方資料，沒有用 Fox、OGS、NNGS。`task2/` 下與外部資料有關的程式（`external_filters/`、`build_ext_shards.py`、`train_ng2_fox_v117.py` 等）屬於做過但未採用的實驗，重現 T2 提交不需要它們。外部資料只用在 T1。
