@@ -23,6 +23,8 @@ from threadpoolctl import threadpool_limits
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "task2_rank_prediction" / "tools"))
+sys.path.insert(0, str(ROOT.parent / "common"))
+sys.path.insert(0, str(ROOT / "pipeline" / "postproc_and_trees"))
 
 import score_t2  # Reuse the judge's method identifier.
 import pm_nested_ensemble_judge_v2 as judge  # Reuse its Caruana and reward implementation.
