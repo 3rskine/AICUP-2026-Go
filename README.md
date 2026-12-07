@@ -1,76 +1,75 @@
-# AICUP 2026 Go — Methods & Engineering Repository
+<h1 align="center">AI CUP 2026 秋季賽<br>圍棋棋力與風格預測競賽</h1>
 
-本倉庫收錄 **AI CUP 2026 圍棋（Go）雙任務** 的完整可重現工程程式碼、資料前處理、訓練與推論管線、驗證工具與單元測試。
+<p align="center">兩個競賽的完整程式碼：資料處理、模型訓練、推論，以及最終提交檔的重現檢查。</p>
 
-> **研究紀錄與完整實驗檢討**：請參閱姊妹倉庫 `AICUP-2026-Go-Research`（包含 `FINAL_CONFIG.md`、完整消融實驗帳本、負面結果清單與技術債檢討）。
+## 競賽與成績
 
----
+| | 競賽 | Public Leaderboard | Private Leaderboard | 程式碼 |
+|:---:|---|:---:|:---:|:---:|
+| 一 | 從圍棋棋譜集辨識玩家（T1） | 0.848484 | **0.850899**（第 33 名／136） | [`task1/`](task1/) |
+| 二 | 從圍棋棋譜預測玩家棋力等級（T2） | 0.6609 | **0.626634**（第 82 名／175） | [`task2/`](task2/) |
 
-## 任務與最終成績
+各任務資料夾有自己的 README，說明訓練、推論與重現步驟。
 
-| 任務 | 目標 | 最終 Public LB | 關鍵最終管線 |
-| :--- | :--- | :---: | :--- |
-| **Task 1 (T1)** | 棋手辨識（從 600 位候選中找出同一棋手，Top-5 指數衰減計分） | **`0.84848484`** (Rank 31/136) | `GoPlayerNet` (3-model `0.50/0.35/0.15`) + 8-TTA + 50% 對稱 L2-SP TTT + Dual-Head 2304-dim Concat LR + `symb_unp` + NCD + CSLS20 |
-| **Task 2 (T2)** | 段位預測（10 類 `D..6D`，容忍 ±1 段指數衰減計分） | **`0.6609`** | 81 合約 `caruana_geom_logpool` 集成，只用官方資料（`task2/pipeline/make_submission.py`） |
-
----
-
-## 目錄結構
+## Repo 結構
 
 ```text
 AICUP-2026-Go-Engineering/
-├── configs/                 # FINAL_CONFIG.md 與 T2 bundle 設定檔
-├── common/                  # 共用驗證與切分工具 (check_submission, score_t2, stable_groupkfold)
-├── task1/
-│   ├── README.md            # T1 訓練與推論操作手冊
-│   ├── train/               # GoPlayerNet 訓練、episodic_qg、資料清洗與快取建置
-│   ├── l1/                  # L1 符號特徵提取與 GPU metric
-│   ├── infer/               # 官方推論、NCD、多模型集成、Dual-Head Concat LR 與 TTT
-│   └── eval/                # SWA 匯出、本地官方/外部驗證池建置與離線消融腳本
-├── task2/
-│   ├── README.md            # T2 訓練、合約推論與集成操作手冊
-│   ├── bundle/              # T2 F0-6,8,9 全量重訓套件 (HSL-SetMIL, E5-SEResNet, ResNet-E4)
-│   └── pipeline/            # 81 合約集成分支、外部過濾、後處理與最終混合解碼器
-└── tests/                   # 合成單元測試與倉庫衛生檢查 (pytest)
+├── task1/            T1 棋手辨識：train/（含 ext/ 外部資料過濾）、l1/、infer/、eval/
+├── task2/            T2 段位預測：bundle/（重訓）、pipeline/（81 合約集成）、shared/（合約機率池）
+├── common/           共用工具：評分器、合約檢查、切分；external_data/ 外部棋譜轉換
+├── configs/          最終設定
+├── tests/            單元測試
+└── LICENSE           MIT
 ```
-
----
-
-## 資料來源（不附原始資料，請自行下載）
-
-| 資料 | 用在 | 來源 |
-|---|---|---|
-| 官方資料 | T1、T2 | [AILAB-NDHU/aicup2026-go-dataset](https://github.com/AILAB-NDHU/aicup2026-go-dataset) |
-| Fox 棋譜 | 只有 T1 | [featurecat/go-dataset](https://github.com/featurecat/go-dataset)（GPL-3.0） |
-| OGS 2021 棋譜 | 只有 T1 | [archive.org/details/ogs2021](https://archive.org/details/ogs2021)（`sgfs-by-date.tar.gz`） |
-| NNGS 棋譜 | 只有 T1 | 公開檔 `NNGS_all_SGF_files_packed_with_PPMd_in7zip.7z` |
-
-外部棋譜轉換程式與過濾規則在 [common/external_data/](common/external_data/)。模型權重與推論所需快取放在 [Release t1-final-v1](https://github.com/3rskine/AICUP-2026-Go-Engineering/releases/tag/t1-final-v1)。
-
-## 重現最終提交檔
-
-| 任務 | 指令 | 預期 SHA-256 |
-|---|---|---|
-| T1 | 見 [task1/infer/README_final.md](task1/infer/README_final.md)（需 CUDA GPU） | `b2ae93e7…f849` |
-| T2 | `python task2/pipeline/make_submission.py --out out/submission_task2.csv --final-json out/FINAL.json` | `65efa17d…66eb` |
-
-2026-12-08 從乾淨 clone 重跑，兩份都逐位元相同。
-
----
 
 ## 快速開始
 
+**1. 取得程式碼**
+
 ```bash
+git clone https://github.com/3rskine/AICUP-2026-Go-Engineering.git
+cd AICUP-2026-Go-Engineering
 pip install -r requirements.txt
-pytest -v
 ```
 
-- 詳細 Task 1 操作流程請見 [task1/README.md](task1/README.md)。
-- 詳細 Task 2 操作流程請見 [task2/README.md](task2/README.md)。
-- 最終實際採用的資料集、10-Fold 切分與超參數請見 [configs/FINAL_CONFIG.md](configs/FINAL_CONFIG.md)。
+**2. 下載權重**：到 [Release t1-final-v1](https://github.com/3rskine/AICUP-2026-Go-Engineering/releases/tag/t1-final-v1) 下載附件，放在 `t1_work/`。
 
----
+| 附件 | 大小 | 用途 |
+|---|---:|---|
+| `epoch_100.pt` | 540 MB | T1 模型 1（權重 0.50） |
+| `A100_C6_SWA.pt`、`A100_preC6_SWA.pt` | 各 12 MB | T1 模型 2、3（權重 0.35、0.15），放到 `t1_work/swa/` |
+| `t1-final-inference-inputs.zip` | 358 MB | T1 推論快取，解開到 `t1_work/` |
+| `train_compact.npz` | 323 MB | 官方訓練資料快取，放到 `task1/l1/nn_cache/` |
+| `SHA256SUMS.txt` | — | 各附件的 SHA-256 |
+
+T2 不需下載：81 個合約的機率檔已在 `task2/shared/t2_pool/`（9 MB）。
+
+**3. 重現最終提交檔**
+
+| 競賽 | 指令 | 環境 | 預期 SHA-256 |
+|---|---|---|---|
+| 一 | `T1_WORK_DIR=t1_work python task1/infer/run_t1_final_3m_duallr_ttt.py --ttt-weight 0.50 --lr-w 0.75 --out out_t1` | CUDA GPU，約 100 秒 | `b2ae93e7…f849` |
+| 二 | `python task2/pipeline/make_submission.py --out out_t2/submission_task2.csv --final-json out_t2/FINAL.json` | CPU 單執行緒，約 47 分鐘 | `65efa17d…66eb` |
+
+2026-12-08 從乾淨 clone 加 Release 重跑，兩份都和實際上傳的檔案逐位元組相同。T1 須在 GPU 上跑：CPU 上的 TTT 會讓 1600 列中 6 列的第 3–5 名順序不同。細節見 [task1/infer/README_final.md](task1/infer/README_final.md)、[task2/README.md](task2/README.md)。
+
+## 資料與權重
+
+- **官方資料**：請從主辦單位的 [aicup2026-go-dataset](https://github.com/AILAB-NDHU/aicup2026-go-dataset) 下載，本 repo 不附原始資料。
+- **外部棋譜（只用於 T1）**：原始檔請自行下載，本 repo 只放轉換與過濾程式。
+
+  | 來源 | 下載 | 授權 |
+  |---|---|---|
+  | Fox | [featurecat/go-dataset](https://github.com/featurecat/go-dataset) | GPL-3.0 |
+  | OGS 2021 | [archive.org/details/ogs2021](https://archive.org/details/ogs2021)（`sgfs-by-date.tar.gz`） | 依原釋出條款 |
+  | NNGS | [zenon/NNGS_SGF_Archive](https://github.com/zenon/NNGS_SGF_Archive)（`NNGS_all_SGF_files_packed_with_PPMd_in7zip.7z`） | 依原釋出條款 |
+
+  轉換程式在 [`common/external_data/`](common/external_data/)，過濾規則與抽樣驗證在 [`task1/train/ext/`](task1/train/ext/)。
+- **過濾後的外部訓練資料** `ext_clean.npz`（4 GB，4,626,238 局、60,346 位棋手）放在 Hugging Face：[3rskine/AICUP-2026-Go-T1-ext-clean](https://huggingface.co/datasets/3rskine/AICUP-2026-Go-T1-ext-clean)。
+- **T2 最終提交只用官方資料**。`task2/` 中與外部資料有關的程式是未採用的實驗。
+- **模型權重**放在 GitHub Releases，不進 git。
 
 ## 授權
 
-本專案以 [MIT License](LICENSE) 釋出（不含任何比賽原始資料集與模型權重檔）。
+本隊程式碼採 [MIT 授權](LICENSE)。外部棋譜及其衍生資料依各來源授權（Fox 為 GPL-3.0）。
