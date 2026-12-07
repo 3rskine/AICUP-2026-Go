@@ -19,7 +19,7 @@ import zlib
 
 import numpy as np
 
-REPO = sys.argv[1]  # AICUP-2026-Go-Engineering
+REPO = sys.argv[1]  # AICUP-2026-Go
 RAW = sys.argv[2]   # D:\ext_verify\raw
 NPZ_DIR = sys.argv[3]  # D:\AICUP_FINAL\t1_ext_clean
 EXT = os.path.join(REPO, "task1", "train", "ext")

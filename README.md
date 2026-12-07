@@ -14,7 +14,7 @@
 ## Repo 結構
 
 ```text
-AICUP-2026-Go-Engineering/
+AICUP-2026-Go/
 ├── task1/            T1 棋手辨識：train/（含 ext/ 外部資料過濾）、l1/、infer/、eval/
 ├── task2/            T2 段位預測：bundle/（重訓）、pipeline/（81 合約集成）、shared/（合約機率池）
 ├── common/           共用工具：評分器、合約檢查、切分；external_data/ 外部棋譜轉換
@@ -28,12 +28,12 @@ AICUP-2026-Go-Engineering/
 **1. 取得程式碼**
 
 ```bash
-git clone https://github.com/3rskine/AICUP-2026-Go-Engineering.git
-cd AICUP-2026-Go-Engineering
+git clone https://github.com/3rskine/AICUP-2026-Go.git
+cd AICUP-2026-Go
 pip install -r requirements.txt
 ```
 
-**2. 下載權重**：到 [Release t1-final-v1](https://github.com/3rskine/AICUP-2026-Go-Engineering/releases/tag/t1-final-v1) 下載附件，放在 `t1_work/`。
+**2. 下載權重**：到 [Release t1-final-v1](https://github.com/3rskine/AICUP-2026-Go/releases/tag/t1-final-v1) 下載附件，放在 `t1_work/`。
 
 | 附件 | 大小 | 用途 |
 |---|---:|---|

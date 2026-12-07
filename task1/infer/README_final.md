@@ -17,7 +17,7 @@ Release `t1-final-v1`：
 | `SHA256SUMS.txt` | 雜湊 |
 
 ```
-gh release download t1-final-v1 -R 3rskine/AICUP-2026-Go-Engineering -D t1_work
+gh release download t1-final-v1 -R 3rskine/AICUP-2026-Go -D t1_work
 cd t1_work && sha256sum -c SHA256SUMS.txt --ignore-missing
 unzip t1-final-inference-inputs.zip
 mkdir -p swa ../task1/l1/nn_cache
