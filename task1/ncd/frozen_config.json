@@ -1,0 +1,9 @@
+{
+  "mode": "local_d4",
+  "k_moves": 120,
+  "comp": "zlib",
+  "dist_type": "qgame_gain",
+  "norm": "csls20",
+  "w_ncd": 0.3,
+  "selection_note": "Broad plateau around w=0.3, qgame_gain, local_d4, zlib (K=60/80/120 all >= 0.3069); K=120 is #1 standalone (0.1650) and has tightest paired bootstrap CI [+0.0217, +0.0546] (p=0.0000)."
+}
