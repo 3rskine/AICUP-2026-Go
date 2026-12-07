@@ -19,6 +19,7 @@ B = Path(os.environ.get("T1_INFER_BUNDLE", str(ROOT / "t1_infer_bundle")))
 L1 = Path(os.environ.get("T1_L1_DIR", str(Path(__file__).resolve().parents[1] / "l1")))
 OFF = B / "off"
 NCD = B / "ncd"
+HERE = Path(__file__).resolve().parent
 CACHE_DIR = ROOT / "pair_concat_055" / "cache"
 W_NN, NCD_WEIGHT, CSLS_K, EMB = 0.8, 0.30, 20, 384
 
@@ -199,7 +200,7 @@ def main():
 
     t0 = time.perf_counter()
     a.out.mkdir(parents=True, exist_ok=True)
-    scorer = load_mod("ext50_scorer_328", B / "score_ext50_ncd_tuning.py")
+    scorer = load_mod("ext50_scorer_328", HERE / "score_ext50_ncd_tuning.py")
     os.environ["L1_DIR"] = str(L1)
     metric = load_mod("l1_gpu_metric_328", L1 / "l1_gpu_metric.py")
     sym = load_mod("l1_symbolic_328", L1 / "l1_symbolic_solve.py")
@@ -208,7 +209,7 @@ def main():
         mu_sd = (tr["s72_mean"], tr["s72_std"])
 
     specs = [
-        ("epoch_100", Path(r"C:\Users\<USER>\Downloads\epoch_100.pt"), 0.50),
+        ("epoch_100", Path(os.environ.get("T1_EPOCH100", str(ROOT / "epoch_100.pt"))), 0.50),
         ("A100_C6_SWA", ROOT / "swa/A100_C6_SWA.pt", 0.35),
         ("A100_preC6_SWA", ROOT / "swa/A100_preC6_SWA.pt", 0.15),
     ]
@@ -254,7 +255,7 @@ def main():
         print(f"  wrote {p} (sha256={sha256(p)[:12]}...)", flush=True)
 
     dl = a.out / "delivery_1600.csv"
-    subprocess.check_call([sys.executable, str(B / "make_delivery.py"),
+    subprocess.check_call([sys.executable, str(HERE / "make_delivery.py"),
                            "--v1", str(B / "submission_task1_v1.csv"),
                            "--pub2", str(preds["pub2"]),
                            "--priv2", str(preds["priv2"]),

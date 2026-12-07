@@ -1,0 +1,1262 @@
+﻿"""T2 NG2 pure-SGF trainer adapted for ticket #116. Builds the NG2 tactical LightGBM and XGBoost pool contracts from official Folds 0-6 plus optional training-only Fox rows. It emits Fold 7 OOF and official test predictions only; Fold 7 truth is reserved for the existing judge, and Fold 8/9 payloads are never opened."""
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import gc
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+for _env in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_env] = "1"
+
+import lightgbm as lgb
+import numpy as np
+import torch
+import torch.nn as nn
+import xgboost as xgb
+from scipy.optimize import minimize_scalar
+from scipy.sparse import csr_matrix, hstack, load_npz, save_npz
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_selection import chi2
+from sklearn.feature_extraction.text import TfidfTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupKFold
+from sklearn.preprocessing import StandardScaler
+WT_NG = Path(__file__).resolve().parents[5]
+DATA_ROOT = Path(os.environ.get("AICUP_DATA_DIR", str(WT_NG / "data")))
+RAW_HD_TRAIN = Path(os.environ.get("AICUP_TRAIN_DIR", str(DATA_ROOT / "training")))
+ASSIGN_JSON = Path(os.environ.get("AICUP_ASSIGN_JSON", str(WT_NG / "shared" / "splits" / "fold_assignment_v1.json")))
+SPLIT_JSON = Path(os.environ.get("AICUP_SPLIT_JSON", str(WT_NG / "shared" / "splits" / "split_manifest_v1.json")))
+FOLD7_Q = Path(os.environ.get("AICUP_FOLD7_Q", str(WT_NG / "dispatch" / "_shared_t2_fold7_questions.json")))
+OFFICIAL_TEST_DIR = Path(os.environ.get("AICUP_T2_OFFICIAL_DIR", str(DATA_ROOT / "official_tests" / "task2")))
+CACHE_DIR = WT_NG / ".cache" / "pm_ng2_aligned_v1"
+OUT_ROOT = WT_NG / "t2_probs_v2"
+
+RANKS = ("D", "C", "B", "A", "1D", "2D", "3D", "4D", "5D", "6D")
+EXP_NEG_1 = math.exp(-1.0)
+N_HASH = 2**20
+HASH_MASK = N_HASH - 1
+SEED = 20261110
+SEEDS5 = [20261106, 20261117, 20261143, 20261204, 20261212]
+WORKERS = 3
+
+HD_RE = re.compile(r"\bHD\[(\d+)\]")
+MOVE_RE = re.compile(r";([BW])\[([^\]]*)\]")
+AB_RE = re.compile(r"AB((?:\[[a-t]{2}\])+)")
+AW_RE = re.compile(r"AW((?:\[[a-t]{2}\])+)")
+PT_RE = re.compile(r"\[([a-t]{2})\]")
+RES_RE = re.compile(r"RE\[([^\]]+)\]", re.I)
+
+HD_STAR_SGF = {
+    2: ("pd", "dp"),
+    3: ("pd", "dp", "dd"),
+    4: ("pd", "dp", "dd", "pp"),
+    5: ("pd", "dp", "dd", "pp", "jj"),
+    6: ("pd", "dp", "dd", "pp", "dj", "pj"),
+    7: ("pd", "dp", "dd", "pp", "dj", "pj", "jj"),
+    8: ("pd", "dp", "dd", "pp", "dj", "pj", "jd", "jp"),
+    9: ("pd", "dp", "dd", "pp", "dj", "pj", "jd", "jp", "jj"),
+}
+
+_STAR_PTS = {(3, 3), (3, 15), (15, 3), (15, 15)}
+_SANSAN_PTS = {(2, 2), (2, 16), (16, 2), (16, 16)}
+_KOMOKU_PTS = {
+    (2, 3), (3, 2), (2, 15), (3, 16),
+    (15, 2), (16, 3), (15, 16), (16, 15),
+}
+_DIFF_IX = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 13, 14, 15, 16, 17, 29, 31, 33, 35, 36, 38, 41, 42, 43]
+
+
+# ==============================================================================
+# D4 Symmetry Tables (Precomputed Once at Import Time)
+# ==============================================================================
+
+def _rot_pt(x: int, y: int, t: int) -> tuple[int, int]:
+    if t == 0:
+        return x, y
+    if t == 1:
+        return 18 - y, x
+    if t == 2:
+        return 18 - x, 18 - y
+    if t == 3:
+        return y, 18 - x
+    if t == 4:
+        return 18 - x, y
+    if t == 5:
+        return y, x
+    if t == 6:
+        return x, 18 - y
+    return 18 - y, 18 - x
+
+
+def _build_static_tables():
+    # Neighbor indices for 19x19 board (idx = c*19 + r)
+    nbrs = []
+    # Ring order: N(0,-1), NE(1,-1), E(1,0), SE(1,1), S(0,1), SW(-1,1), W(-1,0), NW(-1,-1)
+    ring_offsets = ((0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1))
+    rings = []
+    boxes2x2 = []
+    for c in range(19):
+        for r in range(19):
+            nb = []
+            for dc, dr in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nc, nr = c + dc, r + dr
+                if 0 <= nc < 19 and 0 <= nr < 19:
+                    nb.append(nc * 19 + nr)
+            nbrs.append(tuple(nb))
+            rg = []
+            for dc, dr in ring_offsets:
+                nc, nr = c + dc, r + dr
+                rg.append(nc * 19 + nr if (0 <= nc < 19 and 0 <= nr < 19) else -1)
+            rings.append(tuple(rg))
+            bxs = []
+            for dc in (-1, 1):
+                for dr in (-1, 1):
+                    nc, nr = c + dc, r + dr
+                    if 0 <= nc < 19 and 0 <= nr < 19:
+                        bxs.append((nc * 19 + r, c * 19 + nr, nc * 19 + nr))
+            boxes2x2.append(tuple(bxs))
+
+    # Build 65,536 -> canonical D4 3x3 pattern ID LUT
+    # Ring indices: 0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW
+    perm_rot90 = (6, 7, 0, 1, 2, 3, 4, 5)
+    perm_flip = (0, 7, 6, 5, 4, 3, 2, 1)
+
+    def apply_perm(vals: list[int], perm: tuple[int, ...]) -> list[int]:
+        return [vals[p] for p in perm]
+
+    all_perms = []
+    cur = list(range(8))
+    for _ in range(4):
+        all_perms.append(tuple(cur))
+        all_perms.append(tuple(apply_perm(cur, perm_flip)))
+        cur = apply_perm(cur, perm_rot90)
+
+    lut = np.empty(65536, dtype=np.uint16)
+    canon_map: dict[int, int] = {}
+    shifts = [2 * i for i in range(8)]
+    for code in range(65536):
+        digits = [(code >> sh) & 3 for sh in shifts]
+        best = code
+        for p in all_perms[1:]:
+            c2 = 0
+            for idx_i, src_i in enumerate(p):
+                c2 |= digits[src_i] << shifts[idx_i]
+            if c2 < best:
+                best = c2
+        cid = canon_map.get(best)
+        if cid is None:
+            cid = len(canon_map)
+            canon_map[best] = cid
+        lut[code] = cid
+
+    # Precompute D4 octant transforms for each (c, r) -> tuple of t indices minimizing (tc, tr)
+    octant = []
+    for c in range(19):
+        for r in range(19):
+            pts = [_rot_pt(c, r, t) for t in range(8)]
+            m = min(pts)
+            octant.append(tuple(t for t, p in enumerate(pts) if p == m))
+
+    return tuple(nbrs), tuple(rings), tuple(boxes2x2), lut, tuple(octant), len(canon_map)
+
+
+NBRS, RINGS, BOXES2X2, PAT3_LUT, OCTANT_ANCHORS, N_CANON_PAT3 = _build_static_tables()
+SHIFTS_8 = (0, 2, 4, 6, 8, 10, 12, 14)
+
+
+def _hash_tok(tok: str, local_cache: dict[str, int]) -> int:
+    c = local_cache.get(tok)
+    if c is None:
+        digest = hashlib.blake2b(tok.encode("ascii"), digest_size=4).digest()
+        c = int.from_bytes(digest, "little") & HASH_MASK
+        local_cache[tok] = c
+    return c
+
+
+# ==============================================================================
+# Exact 128-Dim M6 v2 + 24-Dim Fast Go Tactical Board Replay + D4 Tokens
+# ==============================================================================
+
+def _norm_entropy(vals: np.ndarray, n_bins: int, hi: float) -> float:
+    if len(vals) == 0:
+        return 0.0
+    hist, _ = np.histogram(vals, bins=n_bins, range=(0.0, hi))
+    p = hist.astype(np.float64) / max(float(hist.sum()), 1.0)
+    p = p[p > 0]
+    h = float(-np.sum(p * np.log2(p)))
+    return float(h / np.log2(n_bins))
+
+
+def _side_feats(
+    pts: list[tuple[int, int]],
+    total_all: int,
+    resp_dists: list[int],
+    end_pts: list[tuple[int, int]],
+) -> np.ndarray:
+    v = np.zeros(48, dtype=np.float32)
+    n = len(pts)
+    if n == 0:
+        return v
+
+    coords = np.asarray(pts, dtype=np.int32)
+    cols = coords[:, 0].astype(np.float32)
+    rows = coords[:, 1].astype(np.float32)
+    edges = np.minimum(np.minimum(cols, 18.0 - cols), np.minimum(rows, 18.0 - rows))
+
+    k15 = min(15, n)
+    e15 = edges[:k15]
+    v[0] = float(np.mean(e15 <= 1.5))
+    v[1] = float(np.mean((e15 > 1.5) & (e15 <= 2.5)))
+    v[2] = float(np.mean((e15 > 2.5) & (e15 <= 3.5)))
+    v[3] = float(np.mean(e15 > 3.5))
+    v[4] = float(np.mean(e15) / 9.0)
+    p15 = pts[:k15]
+    v[5] = sum(1 for p in p15 if p in _STAR_PTS) / k15
+    v[6] = sum(1 for p in p15 if p in _SANSAN_PTS) / k15
+    v[7] = sum(1 for p in p15 if p in _KOMOKU_PTS) / k15
+    v[8] = float((abs(cols[0] - 9.0) + abs(rows[0] - 9.0)) / 18.0)
+
+    k5 = min(5, n)
+    if k5 > 1:
+        j5 = np.abs(np.diff(cols[:k5])) + np.abs(np.diff(rows[:k5]))
+        v[9] = float(np.mean(j5) / 18.0)
+        v[10] = float(np.mean(j5 > 10.0))
+        v[11] = float(np.std(cols[:k5]) / 18.0)
+        v[12] = float(np.std(rows[:k5]) / 18.0)
+
+    v[13] = float(np.mean(edges <= 1.5))
+    v[14] = float(np.mean((edges > 1.5) & (edges <= 2.5)))
+    v[15] = float(np.mean((edges > 2.5) & (edges <= 3.5)))
+    v[16] = float(np.mean(edges > 3.5))
+
+    v[17] = float(np.mean(edges) / 9.0)
+    v[18] = float(np.std(edges) / 9.0) if n > 1 else 0.0
+    v[19] = float(np.mean(cols) / 18.0)
+    v[20] = float(np.mean(rows) / 18.0)
+    v[21] = float(np.std(cols) / 18.0) if n > 1 else 0.0
+    v[22] = float(np.std(rows) / 18.0) if n > 1 else 0.0
+    v[23] = float(abs(np.mean(cols < 9.0) - np.mean(cols > 9.0)))
+    v[24] = float(abs(np.mean(rows < 9.0) - np.mean(rows > 9.0)))
+
+    v[25] = float(np.mean((cols < 9.0) & (rows < 9.0)))
+    v[26] = float(np.mean((cols >= 9.0) & (rows < 9.0)))
+    v[27] = float(np.mean((cols < 9.0) & (rows >= 9.0)))
+    v[28] = float(np.mean((cols >= 9.0) & (rows >= 9.0)))
+
+    v[29] = _norm_entropy(cols, 19, 18.5)
+    v[30] = _norm_entropy(rows, 19, 18.5)
+    zone = np.clip((cols // 5).astype(np.int32), 0, 3) * 4 + np.clip((rows // 5).astype(np.int32), 0, 3)
+    v[31] = _norm_entropy(zone.astype(np.float32), 16, 15.5)
+
+    uniq = len(set(pts)) / n
+    v[32] = float(uniq)
+    v[33] = float(1.0 - uniq)
+    v[34] = float(((cols.max() - cols.min()) * (rows.max() - rows.min())) / 324.0)
+    v[35] = float(np.mean((cols >= 6.0) & (cols <= 12.0) & (rows >= 6.0) & (rows <= 12.0)))
+
+    if n > 1:
+        jumps = np.abs(np.diff(cols)) + np.abs(np.diff(rows))
+        v[36] = float(np.mean(jumps) / 18.0)
+        v[37] = float(np.std(jumps) / 18.0) if len(jumps) > 1 else 0.0
+        v[38] = float(np.mean(jumps <= 2.0))
+        v[39] = float(np.mean((jumps >= 3.0) & (jumps <= 6.0)))
+        v[40] = float(np.mean(jumps > 10.0))
+        k3 = max(1, len(jumps) // 3)
+        open_j = float(np.mean(jumps[:k3]))
+        end_j = float(np.mean(jumps[-k3:]))
+        v[41] = float(np.clip(end_j / (open_j + 0.5), 0.0, 3.0))
+
+    if resp_dists:
+        rd = np.asarray(resp_dists, dtype=np.float32)
+        v[42] = float(np.mean(rd) / 18.0)
+        v[43] = float(np.mean(rd <= 2.0))
+        v[44] = float(np.mean(rd <= 4.0))
+        v[45] = float(np.mean(rd > 10.0))
+
+    if end_pts:
+        ec = np.asarray(end_pts, dtype=np.float32)
+        ee = np.minimum(np.minimum(ec[:, 0], 18.0 - ec[:, 0]), np.minimum(ec[:, 1], 18.0 - ec[:, 1]))
+        v[46] = float(np.mean(ee <= 1.5))
+        v[47] = float(len(end_pts) / max(total_all, 1))
+
+    return v
+
+
+def _chain_stones_and_libs(board: list[int], start: int, seen: list[int], stamp_ref: list[int], lib_cap: int = 4) -> tuple[list[int], int]:
+    """Fast BFS finding chain stones and liberty count (stops counting libs after lib_cap when stones not needed)."""
+    color = board[start]
+    stamp_ref[0] += 1
+    st = stamp_ref[0]
+    stamp_ref[0] += 1
+    lib_st = stamp_ref[0]
+    stack = [start]
+    seen[start] = st
+    stones = [start]
+    n_libs = 0
+    while stack:
+        p = stack.pop()
+        for nb in NBRS[p]:
+            v = board[nb]
+            if v == 0:
+                if seen[nb] != lib_st:
+                    seen[nb] = lib_st
+                    n_libs += 1
+            elif v == color and seen[nb] != st:
+                seen[nb] = st
+                stones.append(nb)
+                stack.append(nb)
+        if lib_cap and n_libs >= lib_cap and len(stones) > 12:
+            # Safe early break only when checking own liberties (>1)
+            return stones, n_libs
+    return stones, n_libs
+
+
+def _check_group_has_lib_or_one(board: list[int], start: int, seen: list[int], stamp_ref: list[int]) -> tuple[list[int], int]:
+    """Exact liberty count capped at 2 for capture/atari detection (collects all stones if 0 libs)."""
+    color = board[start]
+    stamp_ref[0] += 1
+    st = stamp_ref[0]
+    stamp_ref[0] += 1
+    lib_st = stamp_ref[0]
+    stack = [start]
+    seen[start] = st
+    stones = [start]
+    n_libs = 0
+    while stack:
+        p = stack.pop()
+        for nb in NBRS[p]:
+            v = board[nb]
+            if v == 0:
+                if seen[nb] != lib_st:
+                    seen[nb] = lib_st
+                    n_libs += 1
+                    if n_libs >= 2:
+                        return stones, 2
+            elif v == color and seen[nb] != st:
+                seen[nb] = st
+                stones.append(nb)
+                stack.append(nb)
+    return stones, n_libs
+
+
+def _canon_opening_prefix(pts_colors: list[tuple[str, int, int]]) -> str:
+    """D4-canonicalize short opening prefix [(role, c, r), ...] into minimal representation."""
+    best = None
+    for t in range(8):
+        seq = []
+        for ch, c, r in pts_colors:
+            nc, nr = _rot_pt(c, r, t)
+            seq.append((ch, nc, nr))
+        tup = tuple(seq)
+        if best is None or tup < best:
+            best = tup
+    return "/".join(f"{ch}:{nc},{nr}" for ch, nc, nr in best)
+
+
+def extract_game_pure_sgf(
+    sgf_content: str,
+    target_color: str,
+    hd_override: int | None,
+    tok_cache: dict[str, int],
+) -> tuple[np.ndarray, Counter]:
+    """Extract 152-dim dense vector (m6_v2[128] + tactical_24) + hashed 20-bit token Counter[int]."""
+    tc = target_color.upper()
+    oc = "W" if tc == "B" else "B"
+
+    hd_m = HD_RE.search(sgf_content[:250])
+    hd = (int(hd_m.group(1)) if hd_m else 0) if hd_override is None else int(hd_override)
+    has_ab = "AB[" in sgf_content[:600]
+    need_swap = hd >= 2 and not has_ab
+
+    # Setup stones mapped into ego board: 1 = ME, 2 = OPP
+    board = [0] * 361
+    seen = [0] * 361
+    stamp_ref = [0]
+
+    for m_ab in AB_RE.finditer(sgf_content[:1200]):
+        s_val = 1 if tc == "B" else 2
+        for pm in PT_RE.finditer(m_ab.group(1)):
+            c, r = ord(pm.group(1)[0]) - 97, ord(pm.group(1)[1]) - 97
+            if 0 <= c < 19 and 0 <= r < 19:
+                board[c * 19 + r] = s_val
+    for m_aw in AW_RE.finditer(sgf_content[:1200]):
+        s_val = 1 if tc == "W" else 2
+        for pm in PT_RE.finditer(m_aw.group(1)):
+            c, r = ord(pm.group(1)[0]) - 97, ord(pm.group(1)[1]) - 97
+            if 0 <= c < 19 and 0 <= r < 19:
+                board[c * 19 + r] = s_val
+    if need_swap and hd in HD_STAR_SGF:
+        s_val = 1 if tc == "B" else 2
+        for xy in HD_STAR_SGF[hd]:
+            c, r = ord(xy[0]) - 97, ord(xy[1]) - 97
+            board[c * 19 + r] = s_val
+
+    raw_moves: list[tuple[str, str]] = []
+    for m in MOVE_RE.finditer(sgf_content):
+        ch = m.group(1)
+        if need_swap:
+            ch = "W" if ch == "B" else "B"
+        raw_moves.append((ch, m.group(2).lower()))
+
+    my_pts: list[tuple[int, int]] = []
+    opp_pts: list[tuple[int, int]] = []
+    all_pts: list[tuple[int, int]] = []
+    my_resp: list[int] = []
+    opp_resp: list[int] = []
+    onboard_list: list[tuple[str, int, int]] = []
+    my_pass = 0
+    opp_pass = 0
+    prev_color: str | None = None
+    prev_pt: tuple[int, int] | None = None
+    prev_my_pt: tuple[int, int] | None = None
+    last_opp_pt: tuple[int, int] | None = None
+    recent_empty_idx: list[int] = [-1, -1, -1, -1]
+    ko_replays = 0
+
+    tok_counts: Counter = Counter()
+
+    def emit(tok: str, w: float = 1.0):
+        tok_counts[_hash_tok(tok, tok_cache)] += w
+
+    # Tactical accumulators (index 0=ME, 1=OPP)
+    caps_total = [0, 0]
+    cap_events = [0, 0]
+    multicap_events = [0, 0]
+    atari_events = [0, 0]
+    self_atari_events = [0, 0]
+    moves_counted = [0, 0]
+    lib_bins = [0, 0, 0]  # lib==1, lib==2, lib>=3 for ME
+    phase_cap_diff = [0.0, 0.0, 0.0]  # open/mid/end (my - opp captures)
+    my_empty_tri = 0
+    my_hane_cut = 0
+    my_solid_conn = 0
+
+    open_seq: list[tuple[str, int, int]] = []
+    total_raw = len(raw_moves)
+
+    for ply_i, (col_ch, coord) in enumerate(raw_moves):
+        if len(coord) != 2 or coord == "tt":
+            if col_ch == tc:
+                my_pass += 1
+            else:
+                opp_pass += 1
+            prev_color = col_ch
+            prev_pt = None
+            continue
+        c = ord(coord[0]) - 97
+        r = ord(coord[1]) - 97
+        if not (0 <= c < 19 and 0 <= r < 19):
+            continue
+        idx = c * 19 + r
+        is_me = col_ch == tc
+        pt = (c, r)
+
+        all_pts.append(pt)
+        onboard_list.append((col_ch, c, r))
+        if is_me:
+            my_pts.append(pt)
+            if prev_color == oc and prev_pt is not None:
+                my_resp.append(abs(c - prev_pt[0]) + abs(r - prev_pt[1]))
+        else:
+            opp_pts.append(pt)
+            if prev_color == tc and prev_pt is not None:
+                opp_resp.append(abs(c - prev_pt[0]) + abs(r - prev_pt[1]))
+
+        if hd == 0 and len(open_seq) < 8:
+            role_ch = "M" if is_me else "O"
+            open_seq.append((role_ch, c, r))
+
+        # Replay stone on board if legal empty intersection
+        phase = 0 if ply_i < 50 else (1 if ply_i < 150 else 2)
+        side = 1 if is_me else 2
+        other = 3 - side
+        side_ix = 0 if is_me else 1
+
+        if board[idx] == 0:
+            # Check pre-placement 3x3 ring state from perspective of mover (`side` -> 1, `other` -> 2)
+            # Only encode tokens for Target player (`is_me`)
+            if is_me:
+                code = 0
+                rg = RINGS[idx]
+                me_orth = 0
+                opp_orth = 0
+                me_diag = 0
+                for ri in range(8):
+                    nb = rg[ri]
+                    if nb < 0:
+                        val = 3
+                    else:
+                        bv = board[nb]
+                        val = bv  # already 0=empty, 1=ME, 2=OPP!
+                        if (ri & 1) == 0:
+                            if bv == 1:
+                                me_orth += 1
+                            elif bv == 2:
+                                opp_orth += 1
+                        else:
+                            if bv == 1:
+                                me_diag += 1
+                    code |= val << SHIFTS_8[ri]
+                pat3 = int(PAT3_LUT[code])
+
+                # Check empty triangle (3 ME stones + 1 empty in any 2x2 around idx)
+                is_et = 0
+                for a, b, d in BOXES2X2[idx]:
+                    s_cnt = (1 if board[a] == 1 else 0) + (1 if board[b] == 1 else 0) + (1 if board[d] == 1 else 0)
+                    e_cnt = (1 if board[a] == 0 else 0) + (1 if board[b] == 0 else 0) + (1 if board[d] == 0 else 0)
+                    if s_cnt == 2 and e_cnt == 1:
+                        is_et = 1
+                        break
+                if is_et:
+                    my_empty_tri += 1
+                if opp_orth >= 1 and me_diag >= 1:
+                    my_hane_cut += 1
+                elif me_orth >= 2 and not is_et:
+                    my_solid_conn += 1
+
+            board[idx] = side
+            captured_stones = []
+            put_other_atari = 0
+            for nb in NBRS[idx]:
+                if board[nb] == other:
+                    grp, nlibs = _check_group_has_lib_or_one(board, nb, seen, stamp_ref)
+                    if nlibs == 0:
+                        captured_stones.extend(grp)
+                    elif nlibs == 1:
+                        put_other_atari = 1
+
+            n_cap = len(captured_stones)
+            if n_cap > 0:
+                # Deduplicate just in case multiple neighbors belong to same captured group
+                if n_cap > 1:
+                    uniq_cap = set(captured_stones)
+                    for cp in uniq_cap:
+                        board[cp] = 0
+                    n_cap = len(uniq_cap)
+                else:
+                    board[captured_stones[0]] = 0
+                caps_total[side_ix] += n_cap
+                cap_events[side_ix] += 1
+                if n_cap >= 2:
+                    multicap_events[side_ix] += 1
+                phase_cap_diff[phase] += float(n_cap if is_me else -n_cap)
+
+            own_grp, own_libs = _chain_stones_and_libs(board, idx, seen, stamp_ref, lib_cap=4)
+            if own_libs == 0:
+                board[idx] = 0  # illegal suicide ignored cleanly
+            else:
+                moves_counted[side_ix] += 1
+                if idx in recent_empty_idx:
+                    ko_replays += 1
+                recent_empty_idx[ply_i & 3] = idx
+
+                is_self_atari = 1 if (own_libs == 1 and n_cap == 0) else 0
+                if is_self_atari:
+                    self_atari_events[side_ix] += 1
+                if put_other_atari:
+                    atari_events[side_ix] += 1
+
+                if is_me:
+                    if own_libs == 1:
+                        lib_bins[0] += 1
+                    elif own_libs == 2:
+                        lib_bins[1] += 1
+                    else:
+                        lib_bins[2] += 1
+
+                    edge_d = min(c, 18 - c, r, 18 - r)
+                    edge_bin = 0 if edge_d == 0 else (1 if edge_d == 1 else (2 if edge_d == 2 else (3 if edge_d == 3 else 4)))
+                    emit(f"3x|{phase}|{pat3}")
+                    emit(f"3e|{edge_bin}|{pat3}")
+                    l_b = 1 if own_libs == 1 else (2 if own_libs == 2 else (3 if own_libs == 3 else 4))
+                    emit(f"tac|{phase}|c={int(n_cap > 0)}|a={put_other_atari}|sa={is_self_atari}|l={l_b}|et={is_et}")
+
+                    # D4-canonical local shape transitions
+                    rd_val = 99
+                    if last_opp_pt is not None:
+                        oc_x, oc_y = last_opp_pt
+                        rd_val = abs(c - oc_x) + abs(r - oc_y)
+                        if rd_val <= 6:
+                            best_rel = None
+                            for t in OCTANT_ANCHORS[oc_x * 19 + oc_y]:
+                                tx, ty = _rot_pt(oc_x, oc_y, t)
+                                mx, my = _rot_pt(c, r, t)
+                                ez = min(tx, 4)
+                                tup = (ez, mx - tx, my - ty)
+                                if best_rel is None or tup < best_rel:
+                                    best_rel = tup
+                            emit(f"ls1|{phase}|{best_rel[0]}|{best_rel[1]},{best_rel[2]}")
+
+                    jd_val = 99
+                    if prev_my_pt is not None:
+                        px, py = prev_my_pt
+                        jd_val = abs(c - px) + abs(r - py)
+                        if jd_val <= 6:
+                            best_own = None
+                            for t in OCTANT_ANCHORS[px * 19 + py]:
+                                tx, ty = _rot_pt(px, py, t)
+                                mx, my = _rot_pt(c, r, t)
+                                tup = (min(tx, 4), mx - tx, my - ty)
+                                if best_own is None or tup < best_own:
+                                    best_own = tup
+                            emit(f"os2|{phase}|{best_own[0]}|{best_own[1]},{best_own[2]}")
+
+                    jb = 0 if jd_val <= 2 else (1 if jd_val <= 5 else (2 if jd_val <= 10 else 3))
+                    rb = 0 if rd_val <= 2 else (1 if rd_val <= 5 else (2 if rd_val <= 10 else 3))
+                    emit(f"jmp|{phase}|jb={jb}|rb={rb}|eb={edge_bin}")
+                    prev_my_pt = pt
+                else:
+                    last_opp_pt = pt
+
+        prev_color = col_ch
+        prev_pt = pt
+
+    # Emit D4-canonicalized opening prefixes strictly when HD == 0
+    if hd == 0 and len(open_seq) >= 2:
+        for k in (2, 3, 4, 6, 8):
+            if len(open_seq) >= k:
+                emit(f"op{k}|{tc}|{_canon_opening_prefix(open_seq[:k])}")
+
+    # M6 v2 (128 dims)
+    total_all = len(all_pts)
+    cut = (2 * total_all) // 3
+    my_end = [(c, r) for ch, c, r in onboard_list[cut:] if ch == tc]
+    opp_end = [(c, r) for ch, c, r in onboard_list[cut:] if ch == oc]
+
+    my_v = _side_feats(my_pts, total_all, my_resp, my_end)
+    opp_v = _side_feats(opp_pts, total_all, opp_resp, opp_end)
+    diff_v = (my_v[_DIFF_IX] - opp_v[_DIFF_IX]).astype(np.float32)
+
+    glob = np.zeros(8, dtype=np.float32)
+    glob[0] = 1.0 if tc == "B" else 0.0
+    glob[1] = float(total_all / 361.0)
+    glob[2] = float(len(my_pts) / max(total_all, 1))
+    glob[3] = float(my_pass / max(len(my_pts) + my_pass, 1))
+    glob[4] = float(opp_pass / max(len(opp_pts) + opp_pass, 1))
+    if total_all > 1:
+        ac = np.asarray(all_pts, dtype=np.float32)
+        aj = np.abs(np.diff(ac[:, 0])) + np.abs(np.diff(ac[:, 1]))
+        glob[5] = float(np.mean(aj) / 18.0)
+        glob[6] = float(np.std(aj) / 18.0) if len(aj) > 1 else 0.0
+        k3 = max(1, len(aj) // 3)
+        glob[7] = float(np.clip(np.mean(aj[-k3:]) / (np.mean(aj[:k3]) + 0.5), 0.0, 3.0))
+
+    # Single-owner endgame empty-territory floodfill
+    t_me = 0
+    t_opp = 0
+    s_me = 0
+    s_opp = 0
+    visited = [0] * 361
+    for idx0 in range(361):
+        bv = board[idx0]
+        if bv == 1:
+            s_me += 1
+        elif bv == 2:
+            s_opp += 1
+        elif not visited[idx0]:
+            stk = [idx0]
+            visited[idx0] = 1
+            cnt = 0
+            borders = 0
+            while stk:
+                p = stk.pop()
+                cnt += 1
+                for nb in NBRS[p]:
+                    nbv = board[nb]
+                    if nbv == 0:
+                        if not visited[nb]:
+                            visited[nb] = 1
+                            stk.append(nb)
+                    else:
+                        borders |= nbv
+            if borders == 1:
+                t_me += cnt
+            elif borders == 2:
+                t_opp += cnt
+
+    res_m = RES_RE.search(sgf_content[:400])
+    res_txt = res_m.group(1) if res_m else ""
+    early_resign = 1.0 if ("+R" in res_txt and total_raw < 80) else 0.0
+    score_end = 1.0 if (res_txt and "+R" not in res_txt and "+T" not in res_txt) else 0.0
+
+    m_me = max(1, moves_counted[0])
+    m_opp = max(1, moves_counted[1])
+    tac24 = np.array([
+        caps_total[0] / m_me,
+        caps_total[1] / m_opp,
+        cap_events[0] / m_me,
+        cap_events[1] / m_opp,
+        multicap_events[0] / m_me,
+        atari_events[0] / m_me,
+        atari_events[1] / m_opp,
+        self_atari_events[0] / m_me,
+        self_atari_events[1] / m_opp,
+        lib_bins[0] / m_me,
+        lib_bins[1] / m_me,
+        lib_bins[2] / m_me,
+        my_empty_tri / m_me,
+        my_hane_cut / m_me,
+        my_solid_conn / m_me,
+        phase_cap_diff[0] / 20.0,
+        phase_cap_diff[1] / 20.0,
+        phase_cap_diff[2] / 20.0,
+        early_resign,
+        1.0 if total_raw >= 240 else 0.0,
+        score_end,
+        (s_me - s_opp) / 361.0,
+        (t_me - t_opp) / 361.0,
+        ko_replays / max(1, total_all),
+    ], dtype=np.float32)
+
+    dense_152 = np.nan_to_num(np.concatenate([my_v, opp_v, diff_v, glob, tac24]).astype(np.float32), nan=0.0, posinf=5.0, neginf=-5.0)
+    return dense_152, tok_counts
+
+
+# Indices into [152] per-game features for bag quantile stats (72 dims: key m6 + diff + glob + tactical)
+_Q_COLS = np.r_[0:16, 96:128, 128:152]
+
+
+def _pool_bag_dense(mat: np.ndarray, hd_slice: np.ndarray, is_black: float) -> np.ndarray:
+    """Clean HD<=1 subset dense pooling -> [524] float32 (0 is_hd2plus column!)."""
+    clean = hd_slice <= 1
+    sub = mat[clean] if bool(clean.any()) else mat
+    k = float(sub.shape[0])
+    mean_v = sub.mean(axis=0)
+    std_v = sub.std(axis=0)
+    sub_q = sub[:, _Q_COLS]
+    q25 = np.percentile(sub_q, 25, axis=0).astype(np.float32)
+    q50 = np.percentile(sub_q, 50, axis=0).astype(np.float32)
+    q75 = np.percentile(sub_q, 75, axis=0).astype(np.float32)
+    meta = np.array([math.log(k), k / 20.0, float(np.mean(hd_slice == 1)), is_black], dtype=np.float32)
+    return np.concatenate([mean_v, std_v, q25, q50, q75, meta]).astype(np.float32)
+
+
+def _worker_train_player_batch(batch: list[tuple[str, str, int, int, list[tuple[int, str]]]]):
+    """Worker extracts <=20 clean games for each (pid, color) and emits up to 4 (k=5,10,15,20) bags directly."""
+    tok_cache: dict[str, int] = {}
+    out_rows = []
+    for pid, color, fold, rank_ix, games in batch:
+        n = len(games)
+        if n < 5:
+            continue
+        is_b = 1.0 if color == "B" else 0.0
+        g_dense = np.empty((n, 152), dtype=np.float32)
+        g_hd = np.empty(n, dtype=np.int8)
+        g_toks: list[Counter] = []
+        for gi, (hd, sgf) in enumerate(games):
+            d152, tc = extract_game_pure_sgf(sgf, color, hd, tok_cache)
+            g_dense[gi] = d152
+            g_hd[gi] = hd
+            g_toks.append(tc)
+
+        bag_c: Counter = Counter()
+        prev_q = 0
+        for qsize in (5, 10, 15, 20):
+            if n < qsize:
+                break
+            for gi in range(prev_q, qsize):
+                bag_c.update(g_toks[gi])
+            prev_q = qsize
+            dense_bag = _pool_bag_dense(g_dense[:qsize], g_hd[:qsize], is_b)
+            items = sorted(bag_c.items())
+            cols = np.asarray([k for k, _ in items], dtype=np.int32)
+            vals = np.asarray([v for _, v in items], dtype=np.float32)
+            out_rows.append((pid, fold, rank_ix, qsize, dense_bag, cols, vals))
+    return out_rows
+
+
+def _worker_inf_batch(batch: list[tuple[int, str, list[tuple[int, str, str]]]]):
+    """Worker extracts clean HD<=1 pooled bags for Fold 7/test questions."""
+    tok_cache: dict[str, int] = {}
+    out_rows = []
+    for row_i, _, games in batch:
+        hd_arr = np.asarray([hd for hd, _, _ in games], dtype=np.int8)
+        clean_ix = [i for i, (hd, _, _) in enumerate(games) if hd <= 1]
+        use_ix = clean_ix if clean_ix else list(range(len(games)))
+        is_b = float(np.mean([1.0 if games[i][1] == "B" else 0.0 for i in use_ix]))
+        g_dense = np.empty((len(games), 152), dtype=np.float32)
+        bag_c: Counter = Counter()
+        use_set = set(use_ix)
+        for gi, (hd, g_col, sgf) in enumerate(games):
+            d152, tc = extract_game_pure_sgf(sgf, g_col, hd, tok_cache)
+            g_dense[gi] = d152
+            if gi in use_set:
+                bag_c.update(tc)
+        dense_bag = _pool_bag_dense(g_dense, hd_arr, is_b)
+        items = sorted(bag_c.items())
+        cols = np.asarray([k for k, _ in items], dtype=np.int32)
+        vals = np.asarray([v for _, v in items], dtype=np.float32)
+        out_rows.append((row_i, dense_bag, cols, vals))
+    return out_rows
+
+
+def _pairs_to_csr(pairs: list[tuple[np.ndarray, np.ndarray]]) -> csr_matrix:
+    indptr = np.zeros(len(pairs) + 1, dtype=np.int64)
+    lens = np.asarray([len(c) for c, _ in pairs], dtype=np.int64)
+    np.cumsum(lens, out=indptr[1:])
+    tot = int(indptr[-1])
+    indices = np.concatenate([c for c, _ in pairs]) if tot > 0 else np.empty(0, dtype=np.int32)
+    data = np.concatenate([v for _, v in pairs]) if tot > 0 else np.empty(0, dtype=np.float32)
+    return csr_matrix((data, indices, indptr), shape=(len(pairs), N_HASH), dtype=np.float32)
+
+
+# ==============================================================================
+# Cache Builder (Strict Folds 0-6 Train; Precomputed inf_hd Lookup for Inf)
+# ==============================================================================
+
+# Scoring, OOB Temp Calibration, Ordinal Losses & Training Pipeline
+# ==============================================================================
+
+def decode_expected_reward(probs: np.ndarray) -> np.ndarray:
+    u = probs.copy()
+    u[:, :-1] += EXP_NEG_1 * probs[:, 1:]
+    u[:, 1:] += EXP_NEG_1 * probs[:, :-1]
+    return np.argmax(u, axis=1)
+
+
+def score_reward(preds: np.ndarray, y_true: np.ndarray) -> np.ndarray:
+    diff = np.abs(preds - y_true)
+    return np.where(diff == 0, 1.0, np.where(diff == 1, EXP_NEG_1, 0.0))
+
+
+def paired_bootstrap(r_new: np.ndarray, r_ref: np.ndarray, groups: np.ndarray, n_boot: int = 2000, seed: int = 42):
+    diff = np.asarray(r_new, dtype=np.float64) - np.asarray(r_ref, dtype=np.float64)
+    uniq = np.unique(groups)
+    pos = {g: np.flatnonzero(groups == g) for g in uniq}
+    rng = np.random.default_rng(seed)
+    draws = np.empty(n_boot, dtype=np.float64)
+    for b in range(n_boot):
+        ch = rng.choice(uniq, size=len(uniq), replace=True)
+        ix = np.concatenate([pos[g] for g in ch])
+        draws[b] = diff[ix].mean()
+    return float(diff.mean()), float(np.quantile(draws, 0.025)), float(np.quantile(draws, 0.975))
+
+
+def fit_scalar_temp(probs_oob: np.ndarray, y_oob: np.ndarray) -> float:
+    log_p = np.log(np.clip(probs_oob.astype(np.float64), 1e-7, 1.0))
+    row_ix = np.arange(len(y_oob))
+    y_prev = np.clip(y_oob - 1, 0, 9)
+    y_next = np.clip(y_oob + 1, 0, 9)
+    m_prev = (y_oob > 0).astype(np.float64)
+    m_next = (y_oob < 9).astype(np.float64)
+
+    def obj(temp: float) -> float:
+        s = log_p / temp
+        s -= s.max(axis=1, keepdims=True)
+        e = np.exp(s)
+        p = e / e.sum(axis=1, keepdims=True)
+        u = p[row_ix, y_oob] + EXP_NEG_1 * m_prev * p[row_ix, y_prev] + EXP_NEG_1 * m_next * p[row_ix, y_next]
+        return float(-np.mean(np.log(np.clip(u, 1e-7, 1.0))) + 0.02 * (temp - 1.0) ** 2)
+
+    return float(minimize_scalar(obj, bounds=(0.65, 1.45), method="bounded").x)
+
+
+def apply_temp(probs: np.ndarray, temp: float) -> np.ndarray:
+    s = np.log(np.clip(probs.astype(np.float64), 1e-7, 1.0)) / temp
+    s -= s.max(axis=1, keepdims=True)
+    e = np.exp(s)
+    return (e / e.sum(axis=1, keepdims=True)).astype(np.float32)
+
+
+def _corn_cond_to_probs(cond_list: list[np.ndarray]) -> np.ndarray:
+    cond = np.stack(cond_list, axis=1)
+    cum = np.cumprod(cond, axis=1)
+    p = np.zeros((cum.shape[0], 10), dtype=np.float64)
+    p[:, 0] = 1.0 - cum[:, 0]
+    for j in range(1, 9):
+        p[:, j] = cum[:, j - 1] - cum[:, j]
+    p[:, 9] = cum[:, 8]
+    p = np.clip(p, 1e-7, 1.0)
+    return (p / p.sum(axis=1, keepdims=True)).astype(np.float32)
+
+
+def _cum_uncond_to_probs(c_list: list[np.ndarray]) -> np.ndarray:
+    cum = np.stack(c_list, axis=1)
+    for j in range(1, 9):
+        cum[:, j] = np.minimum(cum[:, j], cum[:, j - 1])
+    p = np.zeros((cum.shape[0], 10), dtype=np.float64)
+    p[:, 0] = 1.0 - cum[:, 0]
+    for j in range(1, 9):
+        p[:, j] = cum[:, j - 1] - cum[:, j]
+    p[:, 9] = cum[:, 8]
+    p = np.clip(p, 1e-7, 1.0)
+    return (p / p.sum(axis=1, keepdims=True)).astype(np.float32)
+
+
+def fit_predict_corn_lr(xtr: csr_matrix, ytr: np.ndarray, xevals: list[csr_matrix], c_val: float, seed: int) -> list[np.ndarray]:
+    models = []
+    for k in range(9):
+        m_ge = ytr >= k
+        yb = (ytr[m_ge] > k).astype(np.int8)
+        clf = LogisticRegression(C=c_val, solver="liblinear", max_iter=150, tol=1e-3, random_state=seed + k)
+        clf.fit(xtr[m_ge], yb)
+        models.append(clf)
+    outs = []
+    for xe in xevals:
+        conds = []
+        for clf in models:
+            ix1 = list(clf.classes_).index(1)
+            conds.append(clf.predict_proba(xe)[:, ix1])
+        outs.append(_corn_cond_to_probs(conds))
+    return outs
+
+
+class SparsePlusDenseMLP(nn.Module):
+    def __init__(self, sp_dim: int, d_dim: int, hid: int = 256):
+        super().__init__()
+        self.sp_in = nn.Sequential(
+            nn.Dropout(0.15),
+            nn.Linear(sp_dim, 160),
+            nn.LayerNorm(160),
+            nn.SiLU(),
+            nn.Dropout(0.20),
+        )
+        self.dn_in = nn.Sequential(
+            nn.Linear(d_dim, 160),
+            nn.LayerNorm(160),
+            nn.SiLU(),
+            nn.Dropout(0.15),
+        )
+        self.fuse = nn.Sequential(
+            nn.Linear(320, hid),
+            nn.LayerNorm(hid),
+            nn.SiLU(),
+            nn.Dropout(0.25),
+        )
+        self.res = nn.Sequential(
+            nn.Linear(hid, hid),
+            nn.LayerNorm(hid),
+            nn.SiLU(),
+            nn.Dropout(0.20),
+            nn.Linear(hid, hid),
+            nn.LayerNorm(hid),
+        )
+        self.head = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hid, 10),
+        )
+
+    def forward(self, xs: torch.Tensor, xd: torch.Tensor) -> torch.Tensor:
+        h = self.fuse(torch.cat([self.sp_in(xs), self.dn_in(xd)], dim=1))
+        h = h + self.res(h)
+        return self.head(h)
+
+
+class OrdinalEMDUnimodalLoss(nn.Module):
+    def __init__(self, sigma: float = 0.70, alpha_emd: float = 2.0, beta_rew: float = 1.0, gamma_uni: float = 0.75):
+        super().__init__()
+        self.alpha_emd = alpha_emd
+        self.beta_rew = beta_rew
+        self.gamma_uni = gamma_uni
+        self.ce = nn.CrossEntropyLoss()
+        idx = torch.arange(10, dtype=torch.float32)
+        dist = idx[None, :] - idx[:, None]
+        soft = torch.exp(-0.5 * (dist / sigma) ** 2)
+        soft = soft / soft.sum(dim=1, keepdim=True)
+        self.register_buffer("soft_targets", soft)
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        probs = torch.softmax(logits, dim=1)
+        log_probs = torch.log_softmax(logits, dim=1)
+        ce_loss = self.ce(logits, targets)
+        q_uni = self.soft_targets[targets]
+        uni_kl = -torch.mean(torch.sum(q_uni * log_probs, dim=1))
+        truth_oh = torch.nn.functional.one_hot(targets, 10).float()
+        emd_loss = torch.mean((torch.cumsum(probs, dim=1) - torch.cumsum(truth_oh, dim=1)) ** 2)
+        row_ix = torch.arange(targets.shape[0], device=targets.device)
+        p_y = probs[row_ix, targets]
+        p_prev = torch.where(targets > 0, probs[row_ix, (targets - 1).clamp(min=0)], torch.zeros_like(p_y))
+        p_next = torch.where(targets < 9, probs[row_ix, (targets + 1).clamp(max=9)], torch.zeros_like(p_y))
+        rew_loss = -torch.mean(torch.log(p_y + EXP_NEG_1 * p_prev + EXP_NEG_1 * p_next + 1e-7))
+        return 0.5 * ce_loss + self.gamma_uni * uni_kl + self.alpha_emd * emd_loss + self.beta_rew * rew_loss
+
+
+def mlp_predict(model: nn.Module, xs_csr: csr_matrix, xd_arr: np.ndarray, bs: int = 256) -> np.ndarray:
+    model.eval()
+    outs = []
+    n = xs_csr.shape[0]
+    with torch.no_grad():
+        for st in range(0, n, bs):
+            ed = min(n, st + bs)
+            xs_t = torch.from_numpy(xs_csr[st:ed].toarray().astype(np.float32))
+            xd_t = torch.from_numpy(xd_arr[st:ed].astype(np.float32))
+            outs.append(torch.softmax(model(xs_t, xd_t), dim=1).numpy())
+    return np.concatenate(outs, axis=0)
+
+
+def build_design_fold(
+    tr_raw: csr_matrix,
+    tr_dense: np.ndarray,
+    tr_y: np.ndarray,
+    fit_idx: np.ndarray,
+    eval_raw_list: list[csr_matrix],
+    eval_dense_list: list[np.ndarray],
+    top_k: int = 20000,
+    n_svd: int = 64,
+    dense_scale: float = 0.20,
+):
+    tf = TfidfTransformer(sublinear_tf=True, norm="l2").fit(tr_raw[fit_idx])
+    x_sp_tr = tf.transform(tr_raw[fit_idx])
+    scores, _ = chi2(x_sp_tr, tr_y[fit_idx])
+    scores = np.nan_to_num(scores, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    sel_cols = np.argsort(scores)[-min(top_k, x_sp_tr.shape[1]):]
+
+    sc = StandardScaler().fit(tr_dense[fit_idx])
+    tr_dn_s = np.clip(sc.transform(tr_dense[fit_idx]), -6.0, 6.0).astype(np.float32)
+
+    svd = TruncatedSVD(n_components=min(n_svd, x_sp_tr.shape[1] - 1, len(fit_idx) - 1), random_state=SEED)
+    tr_svd = svd.fit_transform(x_sp_tr).astype(np.float32)
+
+    x_sp_sel_tr = x_sp_tr[:, sel_cols]
+    x_comb_tr = hstack([x_sp_sel_tr, csr_matrix(tr_dn_s * dense_scale)], format="csr", dtype=np.float32)
+
+    eval_comb, eval_sp_sel, eval_dn_s, eval_svd = [], [], [], []
+    for er, ed in zip(eval_raw_list, eval_dense_list):
+        esp = tf.transform(er)
+        eds = np.clip(sc.transform(ed), -6.0, 6.0).astype(np.float32)
+        esv = svd.transform(esp).astype(np.float32)
+        esp_sel = esp[:, sel_cols]
+        eval_comb.append(hstack([esp_sel, csr_matrix(eds * dense_scale)], format="csr", dtype=np.float32))
+        eval_sp_sel.append(esp_sel)
+        eval_dn_s.append(eds)
+        eval_svd.append(esv)
+
+    return x_comb_tr, x_sp_sel_tr, tr_dn_s, tr_svd, eval_comb, eval_sp_sel, eval_dn_s, eval_svd
+
+
+# Ticket #116 wrapper: train only the two tactical contracts and never inspect Fold 8/9.
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfTransformer
+from sklearn.preprocessing import StandardScaler
+
+
+def _ticket116_smoke(workers: int) -> None:
+    """Fast synthetic check of SGF features and both CPU estimator APIs."""
+    import tempfile
+    import time
+    started = time.perf_counter()
+    assert workers in (1, 2, 3)
+    feats, tokens = extract_game_pure_sgf("(;SZ[19];B[pd];W[dp];B[qp];W[dd])", "B", 0, {})
+    assert feats.shape == (152,) and np.isfinite(feats).all() and tokens
+    print(f"smoke feature throughput: 1 game in {time.perf_counter()-started:.3f}s", flush=True)
+    rng = np.random.default_rng(116)
+    x = rng.normal(size=(80, 12)).astype(np.float32)
+    y = np.tile(np.arange(10), 8)
+    for name, estimator in (
+        ("xgb", xgb.XGBClassifier(n_estimators=2, max_depth=2, n_jobs=workers, tree_method="hist", device="cpu", eval_metric="mlogloss")),
+        ("lgbm", lgb.LGBMClassifier(n_estimators=2, max_depth=2, n_jobs=workers, verbosity=-1)),
+    ):
+        estimator.fit(x, y)
+        p = estimator.predict_proba(x[:4])
+        assert p.shape == (4, 10) and np.isfinite(p).all()
+        print(f"smoke {name}: shape={p.shape} elapsed_s={time.perf_counter()-started:.2f}", flush=True)
+    print(f"SMOKE_PASS workers={workers} elapsed_s={time.perf_counter()-started:.2f}", flush=True)
+
+
+def _read_official_rows(path: Path):
+    required = ("player_id", "game_id", "rank", "color", "sgf_content")
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if tuple(reader.fieldnames or ()) != required:
+            raise ValueError(f"{path}: expected exactly five official columns {required}; got {reader.fieldnames}")
+        for row in reader:
+            yield row
+
+
+def _ticket116_collect(args):
+    """Group F0-6 official rows and optional Fox rows before feature extraction."""
+    split_m = json.loads(SPLIT_JSON.read_text(encoding="utf-8"))
+    f8 = set(map(str, split_m["inner_val_players"]))
+    f9 = set(map(str, split_m["outer_holdout_players"]))
+    folds = {str(k): int(v) for k, v in json.loads(ASSIGN_JSON.read_text(encoding="utf-8"))["train_player_fold"].items()}
+    grouped = defaultdict(list)
+    seen_official = set()
+    official_paths = sorted(RAW_HD_TRAIN.glob("train_*.csv"))
+    if not official_paths:
+        raise FileNotFoundError(f"No train_*.csv in configured training directory: {RAW_HD_TRAIN}")
+    for path in official_paths:
+        rank_from_name = path.stem.removeprefix("train_")
+        if rank_from_name not in RANKS:
+            continue
+        # Inspect only the first CSV field (player_id) for excluded records. Do
+        # not decode/parse SGF fields for Fold 7/8/9 or unassigned players.
+        with path.open("rb") as f:
+            header = next(f).decode("utf-8-sig").rstrip("\r\n").split(",")
+            if header != ["player_id", "game_id", "rank", "color", "sgf_content"]:
+                raise ValueError(f"{path}: official five-column schema mismatch")
+            for raw_line in f:
+                first = raw_line.split(b",", 1)[0].strip().strip(b'"')
+                pid = first.decode("utf-8", errors="strict").strip()
+                fold = folds.get(pid, 99)
+                if pid in f8 or pid in f9 or fold > 6 or pid not in folds:
+                    continue
+                fields = next(csv.reader([raw_line.decode("utf-8-sig")]))
+                if len(fields) != 5:
+                    raise ValueError(f"Malformed official record in {path}")
+                _, gid, rank_raw, color_raw, sgf_raw = fields
+                rank = rank_raw.strip(); color = color_raw.strip().upper(); sgf = sgf_raw
+                if rank != rank_from_name or rank not in RANKS or color not in ("B", "W"):
+                    continue
+                hd_m = HD_RE.search(sgf[:250]); hd = int(hd_m.group(1)) if hd_m else 0
+                if hd > 1:
+                    continue
+                grouped[(pid, color)].append((gid.strip(), fold, RANKS.index(rank), hd, sgf))
+                seen_official.add(pid)
+    fox_rows = 0
+    if args.extra:
+        extra_path = args.extra.resolve()
+        digest = hashlib.sha256(extra_path.read_bytes()).hexdigest()
+        for row in _read_official_rows(extra_path):
+            pid = str(row["player_id"]).strip(); rank = str(row["rank"]).strip()
+            color = str(row["color"]).strip().upper(); sgf = str(row["sgf_content"])
+            if not pid or pid in folds or pid in f8 or pid in f9:
+                raise ValueError(f"Fox training player ID is empty or overlaps an official split: {pid!r}")
+            if rank not in RANKS or color not in ("B", "W") or not sgf.startswith("("):
+                raise ValueError(f"Invalid Fox training row for {pid!r}")
+            hd_m = HD_RE.search(sgf[:250]); hd = int(hd_m.group(1)) if hd_m else 0
+            if hd > 1:
+                continue
+            grouped[(pid, color)].append((str(row["game_id"]), -1, RANKS.index(rank), hd, sgf))
+            fox_rows += 1
+        args.extra_sha256 = digest
+    tasks = []
+    for (pid, color), rows in sorted(grouped.items()):
+        if len(rows) < 5:
+            continue
+        # Deterministic cap at 20 games per player/color; Fox stays train-only.
+        rows = sorted(rows, key=lambda x: x[0])
+        seed = int(hashlib.blake2b(f"{pid}:{color}".encode(), digest_size=4).hexdigest(), 16) ^ SEED
+        order = np.random.default_rng(seed).permutation(len(rows))[:20]
+        selected = [rows[int(i)] for i in order]
+        tasks.append((pid, color, selected[0][1], selected[0][2], [(r[3], r[4]) for r in selected]))
+    args.extra_sha256 = getattr(args, "extra_sha256", "none")
+    return tasks, fox_rows
+
+
+def _ticket116_inference(args):
+    """Build inference bags solely for Fold 7 and official test inputs."""
+    fold7_questions = json.loads(FOLD7_Q.read_text(encoding="utf-8"))
+    test_dir = Path(os.environ.get("AICUP_T2_OFFICIAL_DIR", str(OFFICIAL_TEST_DIR)))
+    test_rows = []
+    for filename in ("rank_prediction_test_public.csv", "rank_prediction_test_private.csv"):
+        with (test_dir / filename).open("r", encoding="utf-8-sig", newline="") as f:
+            test_rows.extend(dict(r) for r in csv.DictReader(f))
+    # Frozen pool IDs define exact contract row order. Only Fold 7 and test IDs are loaded.
+    pool_contract = WT_NG / "shared" / "t2_pool" / "NG2-TACTICAL-LGBM"
+    def ids_for(split):
+        with (pool_contract / f"{split}_ids.csv").open("r", encoding="utf-8-sig", newline="") as f:
+            return [r["question_id"] for r in csv.DictReader(f)]
+    ids = {"fold7": ids_for("fold7"), "test": ids_for("test")}
+    q7 = {str(q["question_id"]): q for q in fold7_questions}
+    tests = {str(r["question_id"]): r for r in test_rows}
+    tasks, metas = [], []
+    for split, split_ids in (("fold7", ids["fold7"]), ("test", ids["test"])):
+        for qid in split_ids:
+            if split == "fold7":
+                q = q7[qid]; target = str(q.get("target_color", "B")).upper()
+                games = [(0, str(g.get("color", target)).upper(), g["sgf_content"]) for g in q["games"]]
+            else:
+                row = tests[qid]; n = int(row["num_games"])
+                games = [(0, str(row.get(f"color_{i}", row["color_1"])).upper(), row[f"sgf_{i}"]) for i in range(1, n + 1)]
+            tasks.append((len(tasks), split, games)); metas.append((split, qid, len(games)))
+    dense = np.empty((len(tasks), 524), dtype=np.float32); sparse = [None] * len(tasks)
+    batches = [tasks[i:i + 64] for i in range(0, len(tasks), 64)]
+    with ProcessPoolExecutor(max_workers=args.cpu_workers) as pool:
+        for batch in pool.map(_worker_inf_batch, batches):
+            for ix, dv, cols, vals in batch: dense[ix] = dv; sparse[ix] = (cols, vals)
+    return ids, metas, dense, _pairs_to_csr(sparse)
+
+
+def _ticket116_emit(out_root, name, p7, pt, ids, meta):
+    folder = out_root / name; folder.mkdir(parents=True, exist_ok=True)
+    for split, probs in (("fold7", p7), ("test", pt)):
+        probs = np.clip(probs, 1e-7, 1.0); probs = (probs / probs.sum(1, keepdims=True)).astype(np.float32)
+        if probs.shape != (len(ids[split]), 10): raise RuntimeError(f"{name}/{split} shape mismatch: {probs.shape}")
+        np.save(folder / f"{split}_probs.npy", probs, allow_pickle=False)
+        with (folder / f"{split}_ids.csv").open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f); w.writerow(["question_id"]); w.writerows([[q] for q in ids[split]])
+    (folder / "contract.json").write_text(json.dumps({"model_id":name,"classes":list(RANKS),"train_folds":list(range(7)),"seed":116,"command":"train_ng2_fox.py","extra_sha256":meta["extra_sha256"],"map_tag":meta["map_tag"],"fox_rows":meta["fox_rows"],"fold8_read":False,"fold9_read_or_featurized":False,"fold7_truth_read":False},indent=2) + "\n",encoding="utf-8")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Train the two NG2 tactical contracts with optional Fox training rows.")
+    ap.add_argument("--map-tag", choices=("control", "direct", "shift1", "official", "measured"), default="control")
+    ap.add_argument("--extra", type=Path, help="CSV with exactly player_id,game_id,rank,color,sgf_content; appended to training only")
+    ap.add_argument("--cpu-workers", type=int, default=1)
+    ap.add_argument("--out-root", type=Path, default=Path("ng2_fox_contracts"))
+    ap.add_argument("--smoke", action="store_true")
+    args = ap.parse_args()
+    if not 1 <= args.cpu_workers <= 3: ap.error("--cpu-workers must be 1..3")
+    os.environ["OMP_NUM_THREADS"] = str(args.cpu_workers)
+    torch.set_num_threads(args.cpu_workers)
+    if args.smoke:
+        _ticket116_smoke(args.cpu_workers)
+        return
+    out_root = args.out_root.resolve(); out_root.mkdir(parents=True, exist_ok=True)
+    start = time.perf_counter()
+    tasks, fox_rows = _ticket116_collect(args)
+    batches = [tasks[i:i + 128] for i in range(0, len(tasks), 128)]
+    rows = []
+    with ProcessPoolExecutor(max_workers=args.cpu_workers) as pool:
+        for batch in pool.map(_worker_train_player_batch, batches): rows.extend(batch)
+    if len(rows) < 100: raise RuntimeError(f"too few training bags: {len(rows)}")
+    tr_pid = np.asarray([r[0] for r in rows]); y = np.asarray([r[2] for r in rows], dtype=np.int32)
+    dense = np.stack([r[4] for r in rows]).astype(np.float32)
+    sparse = _pairs_to_csr([(r[5],r[6]) for r in rows])
+    tfidf = TfidfTransformer(sublinear_tf=True).fit_transform(sparse)
+    ncomp = min(32, tfidf.shape[0] - 1, tfidf.shape[1] - 1)
+    svd = TruncatedSVD(n_components=ncomp, n_iter=3, random_state=116)
+    svd_x = svd.fit_transform(tfidf).astype(np.float32)
+    scaler = StandardScaler(); X = np.hstack([scaler.fit_transform(dense), svd_x]).astype(np.float32)
+    ids, inf_meta, inf_dense, inf_sparse = _ticket116_inference(args)
+    tfidf_model = TfidfTransformer(sublinear_tf=True).fit(sparse)
+    inf_tfidf = tfidf_model.transform(inf_sparse)
+    inf_X = np.hstack([scaler.transform(inf_dense), svd.transform(inf_tfidf)]).astype(np.float32)
+    split = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=116)
+    itr, iva = next(split.split(X, y, groups=tr_pid))
+    output = {}
+    for model_id, kind in (("NG2-TACTICAL-XGB","xgb"),("NG2-TACTICAL-LGBM","lgbm")):
+        heads_oob=[]; heads7=[]; headst=[]
+        for k in range(9):
+            yt=(y>k).astype(np.int32)
+            if kind == "xgb":
+                model=xgb.XGBClassifier(n_estimators=420,max_depth=5,learning_rate=.04,subsample=.8,colsample_bytree=.55,reg_alpha=1,reg_lambda=5,min_child_weight=15,tree_method="hist",device="cpu",n_jobs=args.cpu_workers,random_state=116 + k,eval_metric="logloss")
+            else:
+                model=lgb.LGBMClassifier(n_estimators=500,num_leaves=23,max_depth=6,learning_rate=.04,subsample=.8,subsample_freq=1,colsample_bytree=.55,min_child_samples=35,reg_alpha=1,reg_lambda=5,n_jobs=args.cpu_workers,random_state=116 + k,verbosity=-1)
+            model.fit(X[itr],yt[itr]); heads_oob.append(model.predict_proba(X[iva])[:,1]); heads7.append(model.predict_proba(inf_X[:len(ids["fold7"])])[:,1]); headst.append(model.predict_proba(inf_X[len(ids["fold7"]):])[:,1])
+        poob=_cum_uncond_to_probs(heads_oob); temp=fit_scalar_temp(poob,y[iva])
+        p7=apply_temp(_cum_uncond_to_probs(heads7),temp); pt=apply_temp(_cum_uncond_to_probs(headst),temp)
+        _ticket116_emit(out_root,model_id,p7,pt,ids,{"extra_sha256":args.extra_sha256,"map_tag":args.map_tag,"fox_rows":fox_rows})
+        output[model_id]={"oob_rows":len(iva),"temperature":float(temp)}
+    manifest={"training_bags":len(rows),"official_folds":list(range(7)),"fox_rows":fox_rows,"extra_sha256":args.extra_sha256,"map_tag":args.map_tag,"workers":args.cpu_workers,"fold7_truth_read":False,"fold8_read":False,"fold9_read_or_featurized":False,"elapsed_s":time.perf_counter()-start,"contracts":output}
+    (out_root/"training_manifest.json").write_text(json.dumps(manifest,indent=2) + "\n",encoding="utf-8")
+    print(json.dumps(manifest,indent=2),flush=True)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -28,12 +28,15 @@ mv train_compact.npz ../task1/l1/nn_cache/
 ## 2. 執行
 
 ```
-export T1_WORK_DIR=$PWD            # 內含 t1_infer_bundle/、pair_concat_055/、swa/
-python task1/infer/run_t1_final_3m_duallr_ttt.py --out out_final
-sha256sum out_final/delivery_1600.csv
+export T1_WORK_DIR=$PWD/t1_work    # 內含 epoch_100.pt、t1_infer_bundle/、pair_concat_055/、swa/
+python task1/infer/run_t1_final_3m_duallr_ttt.py --ttt-weight 0.50 --lr-w 0.75 --out out_final
+sha256sum out_final/delivery_1600.csv   # 應為 b2ae93e7…
 ```
 
-`epoch_100.pt` 的路徑在腳本 `specs` 內（第 211 行），請改成下載位置。
+- `--ttt-weight 0.50` 必須給，預設 0 會關掉 TTT，結果不同。
+- 必須在 CUDA GPU 上跑。已驗證環境：RTX 4060、Python 3.10、torch 2.5.1+cu121、numpy 2.2.6，約 100 秒。
+- 在 CPU 上跑 TTT，1600 列中有 6 列的第 3–5 名順序不同（第 1 名全部相同），SHA 會對不上。
+- 2026-12-08 從乾淨 clone 加上 Release 重跑，逐位元得到 `b2ae93e7…`。
 
 ## 3. 設定
 

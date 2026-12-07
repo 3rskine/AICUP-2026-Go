@@ -1,17 +1,23 @@
 # Task 2 — 段位預測工程管線 (Rank Prediction)
 
-## 目錄說明
+## 最終提交
 
-- [bundle/](bundle/train_t2.py): `F0–6, 8, 9` 重訓套件，支援 `HSL-TRUNK-SETMIL`、`E5-EGO-SERESNET`、`RESNET-E4` 與 `sample_ext_shards.py` 外部抽樣。
-- [pipeline/](pipeline/blend_final_t2.py): 最終 `0.6608562` 交付腳本（`0.55 × FINAL_06609` + `0.45 × E4refit_06593` log-prob 混合 + 貝氏期望獎勵解碼）與歷史 81 合約管線。
+最終提交為 `submission_task2.csv`（Public 0.6609，SHA-256 `65efa17d7c32…`），由 81 個合約的 Caruana geometric 集成產生。**只用官方資料，未用 Fox、OGS、NNGS。**
 
-## 最終混合解碼範例
+### 重現
 
 ```bash
-python task2/pipeline/blend_final_t2.py \
-  --probs-a /path/to/final_06609_probs.npy \
-  --probs-b /path/to/e4refit_06593_probs.npy \
-  --weight-a 0.55 --weight-b 0.45 \
-  --out-probs ./blended_probs.npy \
-  --out-preds ./blended_preds.npy
+python task2/pipeline/make_submission.py --out out/submission_task2.csv --final-json out/FINAL.json
+sha256sum out/submission_task2.csv   # 應為 65efa17d7c32…
 ```
+
+- 輸入：`task2/shared/t2_pool/`（81 個合約的機率檔與 `POOL_ORDER.json`）、`task2/shared/splits/`。
+- 只用 CPU（集成權重搜尋，不做訓練），單執行緒。
+
+## 目錄說明
+
+- [pipeline/make_submission.py](pipeline/make_submission.py)：最終提交。
+- [bundle/](bundle/train_t2.py)：各合約模型的重訓套件（`HSL-TRUNK-SETMIL`、`E5-EGO-SERESNET`、`RESNET-E4`）。
+- 未採用的實驗：`pipeline/blend_final_t2.py`（0.55 × FINAL + 0.45 × E4refit，Public 0.6608562，低於最終提交）、`external_filters/`、`sample_ext_shards.py`、`build_ext_shards.py` 等外部資料程式。這些都沒有用在最終提交。
+
+- 2026-12-08 從乾淨 clone 重跑，逐位元得到 `65efa17d…`，約 47 分鐘（單執行緒）。
