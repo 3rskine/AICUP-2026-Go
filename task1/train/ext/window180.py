@@ -16,6 +16,7 @@ import collections
 import csv
 import datetime
 import glob
+import hashlib
 import json
 import os
 import sys
@@ -24,6 +25,7 @@ csv.field_size_limit(sys.maxsize)
 
 SRC = os.environ["SRC"]
 WORK = os.environ["WORK"]
+PFX = "ogs" if SRC.startswith("ogs") else SRC
 DAYS = 180
 MIN_GAMES = 30
 
@@ -56,12 +58,16 @@ def best_window(dates):
 
 
 def main():
+    # rule_acct 已套用：同 movehash 只留第一次出現、刪亂碼名與 BOT、每帳號只留選定段位。
+    # 以 (player_id, game_id) 對照，視窗只計入 rule_acct 裡真的保留的那幾局。
     accounts = {}
+    kept_games = set()
     with open(os.path.join(WORK, "%s_rule_acct.csv" % SRC), encoding="utf-8", newline="") as fh:
         rd = csv.reader(fh)
         next(rd)
         for r in rd:
             accounts.setdefault(r[0], r[2])
+            kept_games.add((r[0], r[1]))
 
     games = collections.defaultdict(list)
     missing_dt = 0
@@ -70,8 +76,9 @@ def main():
             for line in fh:
                 mh, path, date, pb, pw, rank, kind, _moves = line.rstrip("\n").split("\t")
                 for name, color in ((pb, "B"), (pw, "W")):
-                    pid = "%s_%s" % (SRC, clean(name))
-                    if pid not in accounts:
+                    pid = "%s_%s" % (PFX, clean(name))
+                    gid = "%s_%s_%s" % (PFX, rank, hashlib.sha1((mh + color).encode()).hexdigest()[:16])
+                    if (pid, gid) not in kept_games:
                         continue
                     d = parse_date(date)
                     if d is None:

@@ -7,7 +7,7 @@ ROOT = os.environ["ROOT"]
 WORK = os.environ["WORK"]
 TDIR = os.environ.get("T1_TEST_DIR", "./t1_ref")  # 官方 T1 測試集 CSV，用於去重
 os.makedirs(WORK, exist_ok=True)
-csv.field_size_limit(sys.maxsize)
+csv.field_size_limit(2**31 - 1)  # Windows 上 sys.maxsize 會溢位
 
 SZ = re.compile(rb"SZ\[(\d+)\]")
 HA = re.compile(rb"HA\[(\d+)\]")
