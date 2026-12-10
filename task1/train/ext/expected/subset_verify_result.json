@@ -1,0 +1,34 @@
+{
+ "per_source_scan": {
+  "fox": {
+   "games_read": 5000,
+   "sides_pid_in_ext_pass": 3362,
+   "sides_pid_in_ext_reject": 500
+  },
+  "ogs": {
+   "games_read": 5000,
+   "sides_pid_in_ext_reject": 73
+  },
+  "nngs": {
+   "games_read": 5000,
+   "sides_pid_in_ext_reject": 3886,
+   "sides_pid_in_ext_pass": 849
+  }
+ },
+ "match": {
+  "fox": {
+   "P1_pass_absent": 2624,
+   "P1_pass_found": 738,
+   "P2_reject_absent": 500
+  },
+  "ogs": {
+   "P2_reject_absent": 73
+  },
+  "nngs": {
+   "P2_reject_absent": 3886,
+   "P1_pass_absent": 561,
+   "P1_pass_found": 288
+  }
+ },
+ "violations_sample": []
+}

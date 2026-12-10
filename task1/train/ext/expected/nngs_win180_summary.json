@@ -1,0 +1,33 @@
+﻿{
+ "source_prefix": "nngs",
+ "selected_accounts_before_window": 520,
+ "accounts_kept": 397,
+ "accounts_dropped_under30_in_window": 123,
+ "rows_kept": 28272,
+ "missing_DT_deleted": 0,
+ "official_label_counts_kept": {
+  "6D": 35,
+  "A": 48,
+  "C": 8,
+  "B": 19,
+  "2D": 23,
+  "5D": 102,
+  "1D": 26,
+  "3D": 52,
+  "4D": 84
+ },
+ "window_start_year_accounts": {
+  "1995": 2,
+  "1996": 8,
+  "1997": 44,
+  "1998": 57,
+  "1999": 82,
+  "2000": 75,
+  "2001": 50,
+  "2002": 54,
+  "2003": 23,
+  "2004": 2
+ },
+ "rows_csv": "<WORK>/filter/nngs_v2/win180/nngs_win180_rows.csv",
+ "window_rule": "per account sliding 180 days by DT; max games; tie -> earliest start; keep >=30"
+}

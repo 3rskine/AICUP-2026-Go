@@ -1,0 +1,36 @@
+﻿{
+ "fox": {
+  "win180_rows_in": 4263421,
+  "unique_paths_read": 3816270,
+  "rules_counts": {
+   "kept_HD0": 4263421
+  },
+  "kept_rows": 4263421,
+  "keys_csv": "<WORK>/ext_out/fox_labeled_keys.csv",
+  "seconds": 67
+ },
+ "ogs": {
+  "win180_rows_in": 336643,
+  "unique_paths_read": 294184,
+  "rules_counts": {
+   "kept_HD0": 335984,
+   "deleted_KM_rule": 293,
+   "kept_HD1": 366
+  },
+  "kept_rows": 336350,
+  "keys_csv": "<WORK>/ext_out/ogs_labeled_keys.csv",
+  "seconds": 215
+ },
+ "nngs": {
+  "win180_rows_in": 28272,
+  "unique_paths_read": 23308,
+  "rules_counts": {
+   "kept_HD0": 25934,
+   "kept_HD1": 555,
+   "deleted_KM_rule": 1783
+  },
+  "kept_rows": 26489,
+  "keys_csv": "<WORK>/ext_out/nngs_labeled_keys.csv",
+  "seconds": 1
+ }
+}

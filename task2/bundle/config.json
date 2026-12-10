@@ -1,0 +1,57 @@
+{
+  "epochs": 300,
+  "save_every": 3,
+  "resume": true,
+  "final_pick": "fold7_best_checkpoint",
+  "holdout_fold": 7,
+  "train_folds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    8,
+    9
+  ],
+  "loss": "CE",
+  "decode": "bayes_expected_reward",
+  "temperature_scaling_on": "fold7",
+  "external_filter": "sd_1p0_mean_exp_idx",
+  "notes": "External filtering uses the +/-1.0 SD rule on mean_exp_idx. The earlier +/-0.25 segment tolerance was a candidate and is not the adopted rule.",
+  "models": [
+    "RESNET-E4",
+    "E5-EGO-SERESNET",
+    "CNN-BiLSTM-T2-25",
+    "HSL3-trunk-SetMIL-T2-20b"
+  ],
+  "open_questions": [
+    "epochs_20_vs_300",
+    "NNGS_list_N1_vs_full",
+    "6D_weight_meaning"
+  ],
+  "epoch_cap_note": "上限只是保險，不是目標；實際停止由 21:30 決定。epoch 多不代表好，以 Fold 7 存檔點曲線決定",
+  "stop_at_wallclock": "2026-11-24 21:30",
+  "final_pick_note": "在 Fold 7 上比較所有存檔點（每 3 epoch），取最佳；不用 training loss，也不預設取最後一個",
+  "sampling": {
+    "method": "align_T1_mixed_K_episodes",
+    "k_weight_table": "D3",
+    "k_weight": {
+      "5": 6,
+      "10": 4,
+      "15": 2,
+      "20": 3
+    },
+    "rank_weight": {
+      "A": 3,
+      "1D": 3,
+      "2D": 3,
+      "3D": 3,
+      "6D": 2,
+      "default": 1
+    },
+    "combine": "per_question_product",
+    "rank_source": "題目的段位（官方 train 檔名 train_<RANK>.csv；外部為平台段位映射後的官方段位）"
+  }
+}
