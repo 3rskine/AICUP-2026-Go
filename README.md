@@ -70,6 +70,10 @@ T2 不需下載：兩條路線的測試機率在 `task2/shared/final_blend/`，8
 - **T2 只用官方資料。**
 - **模型權重**放在 GitHub Releases，不進 git。
 
+## 其他隊伍的解法
+
+競賽一與第 1、2、4、6、21 名的做法比較：[docs/T1_COMPARISON.md](docs/T1_COMPARISON.md)
+
 ## 授權
 
 本隊程式碼採 [MIT 授權](LICENSE)。外部棋譜及其衍生資料依各來源授權（Fox 為 GPL-3.0）。
