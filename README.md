@@ -11,6 +11,8 @@
 
 各任務資料夾有自己的 README，說明訓練、推論與重現步驟。
 
+**賽後檢討：** 競賽一與第 1、2、4、6、21 名的做法比較，見 [docs/T1_COMPARISON.md](docs/T1_COMPARISON.md)。
+
 ## Repo 結構
 
 ```text
