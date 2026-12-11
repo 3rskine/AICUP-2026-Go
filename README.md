@@ -11,7 +11,18 @@
 
 各任務資料夾有自己的 README，說明訓練、推論與重現步驟。
 
-**賽後檢討：** 競賽一與第 1、2、4、6、21 名的做法比較，見 [docs/T1_COMPARISON.md](docs/T1_COMPARISON.md)。
+## 其他隊伍的程式碼（競賽一）
+
+| 名次 | 隊伍 | Private | 程式碼 |
+|:---:|---|:---:|---|
+| 1 | TEAM_11820 | 0.9341 | [bkttt0429/AI_CUP_2026-2](https://github.com/bkttt0429/AI_CUP_2026-2) |
+| 2 | TEAM_11966 | 0.9256 | [fivefive55/aicup2026-go1](https://github.com/fivefive55/aicup2026-go1) |
+| 4 | TEAM_11307 | 0.9234 | [AuricTW/aicup2026-go](https://github.com/AuricTW/aicup2026-go) |
+| 6 | TEAM_10957 | 0.9180 | [ShawnChiu/ai-cup-gowho](https://github.com/ShawnChiu/ai-cup-gowho) |
+| 21 | TEAM_10990 | 0.8855 | [goog-msft-fb-nflx-nvda-aapl/aicup2026-go-task1](https://github.com/goog-msft-fb-nflx-nvda-aapl/aicup2026-go-task1) |
+| 33 | **本隊 TEAM_11659** | **0.8509** | 本 repo |
+
+各隊做法與我們的逐項比較，見 [docs/T1_COMPARISON.md](docs/T1_COMPARISON.md)。
 
 ## Repo 結構
 
@@ -71,10 +82,6 @@ T2 不需下載：兩條路線的測試機率在 `task2/shared/final_blend/`，8
 - **過濾後的外部訓練資料** `ext_clean.npz`（4 GB，4,626,238 局、60,346 位棋手）放在 Hugging Face：[3rskine/AICUP-2026-Go-T1-ext-clean](https://huggingface.co/datasets/3rskine/AICUP-2026-Go-T1-ext-clean)。
 - **T2 只用官方資料。**
 - **模型權重**放在 GitHub Releases，不進 git。
-
-## 其他隊伍的解法
-
-競賽一與第 1、2、4、6、21 名的做法比較：[docs/T1_COMPARISON.md](docs/T1_COMPARISON.md)
 
 ## 授權
 
